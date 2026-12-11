@@ -19,6 +19,9 @@ pipeline {
         AWS_REGION = 'us-east-1'
         AWS_ACCOUNT_ID = '084149021663'
         ECR_REPOSITORY = 'jenkins-pipeline-production-app'
+        ECS_CLUSTER = 'jenkins-production-app'
+        ECS_SERVICE = 'jenkins-production-app-TD-service-v056jzpn'
+        ECS_CONTAINER_NAME = 'node-app'
     }
 
     stages {
@@ -101,6 +104,72 @@ pipeline {
                     docker push ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${BUILD_NUMBER}
                 
                  '''
+            }
+        }
+
+        stage('Deploy to ECS Fargate') {
+            steps {
+                sh '''
+                    set -e
+
+                    ECR_IMAGE="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${BUILD_NUMBER}"
+
+                    echo "Fetching current ECS task definition..."
+
+                    aws ecs describe-task-definition \
+                        --task-definition jenkins-production-app-TD \
+                        --region ${AWS_REGION} \
+                        --query taskDefinition > task-definition.json
+
+                    echo "Updating container image..."
+
+                    jq --arg IMAGE "$ECR_IMAGE" \
+                    --arg CONTAINER "$ECS_CONTAINER_NAME" '
+                        .containerDefinitions |= map(
+                            if .name == $CONTAINER
+                            then .image = $IMAGE
+                            else .
+                            end
+                        )
+                        | del(
+                            .taskDefinitionArn,
+                            .revision,
+                            .status,
+                            .requiresAttributes,
+                            .compatibilities,
+                            .registeredAt,
+                            .registeredBy,
+                            .deregisteredAt
+                        )
+                    ' task-definition.json > new-task-definition.json
+
+                    echo "Registering new task definition revision..."
+
+                    NEW_TASK_DEF=$(aws ecs register-task-definition \
+                        --cli-input-json file://new-task-definition.json \
+                        --region ${AWS_REGION} \
+                        --query 'taskDefinition.taskDefinitionArn' \
+                        --output text)
+
+                    echo "New task definition: $NEW_TASK_DEF"
+
+                    echo "Updating ECS service..."
+
+                    aws ecs update-service \
+                        --cluster ${ECS_CLUSTER} \
+                        --service ${ECS_SERVICE} \
+                        --task-definition "$NEW_TASK_DEF" \
+                        --region ${AWS_REGION}
+
+                    echo "Waiting for ECS service stability..."
+
+                    aws ecs wait services-stable \
+                        --cluster ${ECS_CLUSTER} \
+                        --services ${ECS_SERVICE} \
+                        --region ${AWS_REGION}
+
+                    echo "ECS deployment completed successfully."
+                '''
             }
         }
 
